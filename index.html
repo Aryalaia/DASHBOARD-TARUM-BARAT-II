@@ -1,0 +1,658 @@
+/**
+ * ============================================================
+ * GLASSY DASHBOARD V24 — PERFORMANCE DESEMBER 2026 TARUM BARAT II
+ * Google Apps Script Backend (Code.gs)
+ * ============================================================
+ * Mendukung 7 sheet sebagai menu sidebar kiri:
+ *   1. REVENUE          (Dashboard Utama + Staff + Conversion)
+ *   2. PRODUCT FOCUS    (Lazy-load tabel & ringkasan)
+ *   3. ICT&CE           (Lazy-load tabel & ringkasan)
+ *   4. DATA BRAND       (Lazy-load tabel & ringkasan)
+ *   5. THIS MONTH       (Lazy-load transaksi + search + pagination)
+ *   6. LAST MONTH       (Lazy-load transaksi + search + pagination)
+ *   7. DATA INSTALLMENT (Lazy-load rekap cicilan + search + pagination)
+ */
+
+const CONFIG = {
+  APP_TITLE: 'Glassy Dashboard — Tarum Barat II (14107)',
+  REVENUE_SHEET: 'REVENUE',
+
+  // Daftar email Google yang diizinkan (huruf kecil semua).
+  // Contoh: ['manager@perusahaan.com', 'anggie@perusahaan.com']
+  ALLOWED_EMAILS: [
+    // 'email.kamu@gmail.com',
+  ],
+
+  // PIN cadangan jika email @gmail.com pribadi tidak terbaca Apps Script
+  // Kosongkan '' jika hanya ingin memakai ALLOWED_EMAILS (Google Workspace)
+  ACCESS_PIN: '14107',
+
+  // Judul 2 tabel kontribusi di bawah tab REVENUE
+  CONTRIB_1_TITLE: 'Kontribusi SDA',
+  CONTRIB_2_TITLE: 'Kontribusi ACC',
+
+  // Sheet yang diizinkan untuk diakses lewat menu sidebar
+  ALLOWED_SHEETS: [
+    'REVENUE',
+    'PRODUCT FOCUS',
+    'ICT&CE',
+    'DATA BRAND'
+  ]
+};
+
+/**
+ * Entry point Web App
+ */
+function doGet(e) {
+  const p = (e && e.parameter) ? e.parameter : {};
+  const action = String(p.action || 'dashboard').toLowerCase();
+  const pin = String(p.pin || '');
+  let payload;
+
+  if (action === 'sheet') {
+    payload = getSheetViewData(
+      String(p.name || ''),
+      {
+        page: Number(p.page) || 1,
+        pageSize: Number(p.pageSize) || 35,
+        query: String(p.query || '')
+      },
+      pin
+    );
+  } else {
+    payload = getDashboardData(pin);
+  }
+
+  return ContentService
+    .createTextOutput(JSON.stringify(payload))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+/**
+ * Cek akses user berdasarkan Whitelist Email / PIN
+ */
+function checkAccess_(providedPin) {
+  let userEmail = '';
+  try {
+    userEmail = (Session.getActiveUser().getEmail() || '').trim().toLowerCase();
+  } catch (e) {
+    userEmail = '';
+  }
+
+  const normalizedList = CONFIG.ALLOWED_EMAILS.map(function (e) {
+    return String(e || '').trim().toLowerCase();
+  }).filter(Boolean);
+  const hasWhitelist = normalizedList.length > 0;
+
+  if (userEmail && hasWhitelist && normalizedList.indexOf(userEmail) !== -1) {
+    return { authorized: true, email: userEmail, method: 'email' };
+  }
+  if (userEmail && hasWhitelist && normalizedList.indexOf(userEmail) === -1) {
+    return {
+      authorized: false,
+      needPin: false,
+      email: userEmail,
+      message: 'Akun Google Anda (' + userEmail + ') tidak terdaftar di whitelist dashboard ini.'
+    };
+  }
+  if (CONFIG.ACCESS_PIN) {
+    if (String(providedPin || '').trim() === String(CONFIG.ACCESS_PIN).trim()) {
+      return { authorized: true, email: userEmail || 'Authorized User', method: 'pin' };
+    }
+    return {
+      authorized: false,
+      needPin: true,
+      email: userEmail,
+      message: providedPin
+        ? 'PIN akses tidak sesuai. Silakan coba lagi.'
+        : 'Masukkan PIN akses untuk membuka dashboard.'
+    };
+  }
+  if (!hasWhitelist) {
+    return { authorized: true, email: userEmail || 'Guest', method: 'open' };
+  }
+  return {
+    authorized: false,
+    needPin: false,
+    email: userEmail,
+    message: 'Akses ditolak. Pastikan login dengan akun Google yang terdaftar.'
+  };
+}
+
+/**
+ * Mengambil daftar data utama (tab REVENUE + ringkasan harian THIS MONTH untuk grafik area)
+ */
+function getDashboardData(providedPin) {
+  const access = checkAccess_(providedPin);
+  if (!access.authorized) {
+    return { authorized: false, needPin: access.needPin, email: access.email, message: access.message };
+  }
+
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheetByName(CONFIG.REVENUE_SHEET);
+    if (!sheet) throw new Error('Tab "' + CONFIG.REVENUE_SHEET + '" tidak ditemukan.');
+
+    // Daftar tab yang tersedia di file saat ini
+    const existingTabs = ss.getSheets().map(function (sh) {
+      return { name: sh.getName(), rows: sh.getLastRow(), cols: sh.getLastColumn() };
+    });
+
+    const maxRow = Math.max(sheet.getLastRow(), 55);
+    const maxCol = Math.max(sheet.getLastColumn(), 14);
+    const displayGrid = sheet.getRange(1, 1, maxRow, maxCol).getDisplayValues();
+    const rawGrid = sheet.getRange(1, 1, maxRow, maxCol).getValues();
+
+    const cellText = function (r, c) {
+      if (r < 1 || c < 1 || r > displayGrid.length || c > displayGrid[0].length) return '';
+      return String(displayGrid[r - 1][c - 1] || '').trim();
+    };
+    const cellNum = function (r, c) {
+      if (r < 1 || c < 1 || r > rawGrid.length || c > rawGrid[0].length) return 0;
+      const raw = rawGrid[r - 1][c - 1];
+      if (typeof raw === 'number' && !isNaN(raw)) return raw;
+      return parseIndoNumber_(displayGrid[r - 1][c - 1]);
+    };
+    const firstText = function (r, c1, c2) {
+      for (let c = c1; c <= c2; c++) {
+        const t = cellText(r, c);
+        if (t !== '') return t;
+      }
+      return '';
+    };
+    const firstNum = function (r, c1, c2) {
+      for (let c = c1; c <= c2; c++) {
+        if (cellText(r, c) !== '') return cellNum(r, c);
+      }
+      return 0;
+    };
+
+    const store = {
+      title: cellText(1, 3) || 'STORE PERFORMANCES DASHBOARD',
+      name: cellText(2, 3) || 'Tarum Barat II',
+      code: cellText(3, 3) || '14107',
+      updateDate: firstText(1, 11, 13) || new Date().toLocaleString('id-ID'),
+      totalDays: firstNum(2, 11, 13) || 31,
+      timeGone: firstNum(3, 11, 13) || 0,
+      remainingDays: firstNum(4, 11, 13) || 0,
+      monthLabel: cellText(7, 2) || 'Desember 2026'
+    };
+
+    const kpi = {
+      targetStore: cellNum(7, 3),
+      realtimeRevenue: cellNum(7, 4),
+      perDay: cellNum(7, 5),
+      revenueExpected: cellNum(7, 6),
+      estAchievePct: normalizePct_(rawGrid[6] && rawGrid[6][6], cellText(7, 7)),
+      lmRevenue: cellNum(7, 8),
+      valueGrowth: cellNum(7, 9),
+      pctGrowth: normalizePct_(rawGrid[6] && rawGrid[6][9], cellText(7, 10)),
+      koefisienTarget: firstNum(7, 11, 13)
+    };
+
+    const statusStore = [];
+    const needToImprove = [];
+    for (let r = 12; r <= 18; r++) {
+      const sLabel = cellText(r, 9);
+      const sVal = cellText(r, 10);
+      if (sLabel && sVal && sLabel.toUpperCase().indexOf('STATUS') === -1) {
+        statusStore.push({ label: sLabel, pct: normalizePct_(rawGrid[r - 1] && rawGrid[r - 1][9], sVal) });
+      }
+      const nLabel = cellText(r, 12);
+      const nVal = cellText(r, 13);
+      if (nLabel && nVal && nLabel.toUpperCase().indexOf('IMPROVE') === -1) {
+        needToImprove.push({ label: nLabel, pct: normalizePct_(rawGrid[r - 1] && rawGrid[r - 1][12], nVal) });
+      }
+    }
+
+    const staffSales = [];
+    for (let r = 14; r <= 19; r++) {
+      const name = cellText(r, 2);
+      if (!name || name.toUpperCase().indexOf('GRAND') !== -1 || name.toUpperCase().indexOf('TOTAL') !== -1) continue;
+      if (name.toUpperCase().indexOf('CONVERTION') !== -1) break;
+      staffSales.push({
+        fullName: name,
+        shortName: shortenName_(name),
+        target: cellNum(r, 3),
+        actual: cellNum(r, 4),
+        mtdPct: normalizePct_(rawGrid[r - 1] && rawGrid[r - 1][4], cellText(r, 5)),
+        selisih: cellNum(r, 6),
+        perDay: cellNum(r, 7)
+      });
+    }
+
+    const conversion = {
+      targetConvertion: firstNum(23, 3, 5),
+      estRevenue: firstNum(22, 12, 13),
+      estAchievePct: normalizePct_(rawGrid[22] && rawGrid[22][11], firstText(23, 12, 13)),
+      perDay: firstNum(24, 12, 13),
+      rows: []
+    };
+    for (let r = 27; r <= 32; r++) {
+      const name = cellText(r, 2);
+      if (!name || name.toUpperCase().indexOf('STAFF') !== -1) continue;
+      if (name.toUpperCase().indexOf('PHONE') !== -1) break;
+      if (name.toUpperCase().indexOf('GRAND') !== -1 || name.toUpperCase().indexOf('TOTAL') !== -1) continue;
+      conversion.rows.push({
+        fullName: name,
+        shortName: shortenName_(name),
+        realGroupA: cellNum(r, 3),
+        realGroupB: cellNum(r, 4),
+        realGroupC: cellNum(r, 5),
+        convGroupA: cellNum(r, 6),
+        convGroupAPct: normalizePct_(rawGrid[r - 1] && rawGrid[r - 1][6], cellText(r, 7)),
+        convGroupB: cellNum(r, 8),
+        convGroupBPct: normalizePct_(rawGrid[r - 1] && rawGrid[r - 1][8], cellText(r, 9)),
+        convGroupC: cellNum(r, 10),
+        convGroupCPct: normalizePct_(rawGrid[r - 1] && rawGrid[r - 1][10], cellText(r, 11)),
+        total: cellNum(r, 12),
+        kontribusiPct: normalizePct_(rawGrid[r - 1] && rawGrid[r - 1][12], cellText(r, 13)),
+        targetStaff: cellNum(r, 14)
+      });
+    }
+
+    const phoneHydrogel = [];
+    for (let r = 36; r <= 41; r++) {
+      const name = cellText(r, 2);
+      if (!name || name.toUpperCase().indexOf('STAFF') !== -1) continue;
+      if (name.toUpperCase().indexOf('DESEMBER') !== -1) break;
+      const phone = cellNum(r, 3);
+      const hydrogel = cellNum(r, 4);
+      if (phone === 0 && hydrogel === 0 && name.toUpperCase().indexOf('GRAND') === -1) continue;
+      phoneHydrogel.push({
+        fullName: name,
+        shortName: shortenName_(name),
+        isTotal: name.toUpperCase().indexOf('GRAND') !== -1 || name.toUpperCase().indexOf('TOTAL') !== -1,
+        phone: phone,
+        hydrogel: hydrogel,
+        crPct: normalizePct_(rawGrid[r - 1] && rawGrid[r - 1][4], cellText(r, 5))
+      });
+    }
+
+    const tvAcc = [];
+    for (let r = 36; r <= 41; r++) {
+      const name = cellText(r, 8);
+      if (!name || name.toUpperCase().indexOf('STAFF') !== -1) continue;
+      const indoTv = firstNum(r, 9, 10);
+      const acc = firstNum(r, 11, 12);
+      const pct = normalizePct_(rawGrid[r - 1] && rawGrid[r - 1][12], cellText(r, 13));
+      if (indoTv === 0 && acc === 0 && name.toUpperCase().indexOf('GRAND') === -1) continue;
+      tvAcc.push({
+        fullName: name,
+        shortName: shortenName_(name),
+        isTotal: name.toUpperCase().indexOf('GRAND') !== -1 || name.toUpperCase().indexOf('TOTAL') !== -1,
+        indoTv: indoTv,
+        tvAcc: acc,
+        crPct: pct
+      });
+    }
+
+    const contrib1 = [];
+    for (let r = 46; r <= 53; r++) {
+      const name = cellText(r, 2);
+      if (!name || name.toUpperCase().indexOf('STAFF') !== -1) continue;
+      const value = cellNum(r, 3);
+      const pct = normalizePct_(rawGrid[r - 1] && rawGrid[r - 1][3], cellText(r, 4));
+      if (value === 0 && name.toUpperCase().indexOf('GRAND') === -1) continue;
+      contrib1.push({
+        fullName: name,
+        shortName: shortenName_(name),
+        isTotal: name.toUpperCase().indexOf('GRAND') !== -1 || name.toUpperCase().indexOf('TOTAL') !== -1,
+        value: value,
+        pct: pct
+      });
+    }
+
+    const contrib2 = [];
+    for (let r = 46; r <= 53; r++) {
+      const name = cellText(r, 8);
+      if (!name || name.toUpperCase().indexOf('STAFF') !== -1) continue;
+      const value = firstNum(r, 9, 10);
+      const pct = normalizePct_(rawGrid[r - 1] && rawGrid[r - 1][11], firstText(r, 11, 12));
+      if (value === 0 && name.toUpperCase().indexOf('GRAND') === -1) continue;
+      contrib2.push({
+        fullName: name,
+        shortName: shortenName_(name),
+        isTotal: name.toUpperCase().indexOf('GRAND') !== -1 || name.toUpperCase().indexOf('TOTAL') !== -1,
+        value: value,
+        pct: pct
+      });
+    }
+
+    // Ambil trend harian ringan dari tab THIS MONTH (kolom E=Create date, AK=Sale Price (VAT))
+    const dailyTrend = buildDailyTrend_(ss.getSheetByName('THIS MONTH'));
+
+    return {
+      authorized: true,
+      user: { email: access.email, method: access.method },
+      labels: { contrib1Title: CONFIG.CONTRIB_1_TITLE, contrib2Title: CONFIG.CONTRIB_2_TITLE },
+      sheets: existingTabs,
+      store: store,
+      kpi: kpi,
+      statusStore: statusStore,
+      needToImprove: needToImprove,
+      staffSales: staffSales,
+      conversion: conversion,
+      phoneHydrogel: phoneHydrogel,
+      tvAcc: tvAcc,
+      contrib1: contrib1,
+      contrib2: contrib2,
+      dailyTrend: dailyTrend
+    };
+  } catch (err) {
+    return { authorized: true, error: err.message || String(err) };
+  }
+}
+
+/**
+ * Lazy-load isi sheet apa pun untuk menu sidebar kiri
+ * (PRODUCT FOCUS, ICT&CE, DATA BRAND, THIS MONTH, LAST MONTH, DATA INSTALLMENT)
+ */
+function getSheetViewData(sheetName, opts, providedPin) {
+  const access = checkAccess_(providedPin);
+  if (!access.authorized) {
+    return { authorized: false, needPin: access.needPin, message: access.message };
+  }
+
+  try {
+    const name = String(sheetName || '').trim();
+    if (CONFIG.ALLOWED_SHEETS.indexOf(name) === -1) {
+      throw new Error('Sheet "' + name + '" tidak diizinkan.');
+    }
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const sheet = ss.getSheetByName(name);
+    if (!sheet) throw new Error('Tab "' + name + '" tidak ditemukan di Spreadsheet.');
+
+    const lastRow = sheet.getLastRow();
+    const lastCol = sheet.getLastColumn();
+    if (lastRow === 0 || lastCol === 0) {
+      return { authorized: true, sheetName: name, mode: 'matrix', rows: [], totalRows: 0 };
+    }
+
+    // Mode Transaksi Besar (Search + Pagination + Ringkasan Cepat)
+    if (name === 'THIS MONTH' || name === 'LAST MONTH' || name === 'DATA INSTALLMENT') {
+      const options = opts || {};
+      const page = Math.max(1, Number(options.page) || 1);
+      const pageSize = Math.min(100, Math.max(15, Number(options.pageSize) || 35));
+      const query = String(options.query || '').trim().toLowerCase();
+
+      // Pilih kolom penting agar tampilan cepat, rapi & ringan di browser
+      const wantedCols = name === 'DATA INSTALLMENT'
+        ? [
+            { idx: 1, label: 'Week' },
+            { idx: 2, label: 'Code SO' },
+            { idx: 3, label: 'Tanggal' },
+            { idx: 4, label: 'Financing' },
+            { idx: 6, label: 'Harga Barang', isNum: true },
+            { idx: 7, label: 'DP Klien', isNum: true },
+            { idx: 8, label: 'Dibayar', isNum: true },
+            { idx: 12, label: 'Kategori' },
+            { idx: 15, label: 'Produk' },
+            { idx: 16, label: 'Tenor' }
+          ]
+        : [
+            { idx: 3, label: 'ID SO' },
+            { idx: 5, label: 'Tanggal' },
+            { idx: 6, label: 'Customer' },
+            { idx: 24, label: 'Staff' },
+            { idx: 33, label: 'Produk' },
+            { idx: 36, label: 'Qty', isNum: true },
+            { idx: 37, label: 'Sale Price (VAT)', isNum: true },
+            { idx: 40, label: 'Kategori' },
+            { idx: 42, label: 'Brand' },
+            { idx: 16, label: 'Status' }
+          ];
+
+      const maxColToRead = Math.min(lastCol, wantedCols.reduce(function (m, c) { return Math.max(m, c.idx); }, 1));
+      const values = sheet.getRange(1, 1, lastRow, maxColToRead).getDisplayValues();
+      const rawValues = sheet.getRange(1, 1, lastRow, maxColToRead).getValues();
+
+      const dataRows = [];
+      let totalValue = 0;
+      let totalQty = 0;
+      const groupTotals = {};
+
+      for (let r = 1; r < values.length; r++) {
+        const row = values[r];
+        const rawRow = rawValues[r];
+        const keyCheck = String(row[wantedCols[1].idx - 1] || row[0] || '').trim();
+        if (!keyCheck) continue;
+
+        const projected = wantedCols.map(function (c) {
+          return String(row[c.idx - 1] || '').trim();
+        });
+
+        if (query) {
+          const hay = projected.join(' ').toLowerCase();
+          if (hay.indexOf(query) === -1) continue;
+        }
+
+        if (name === 'DATA INSTALLMENT') {
+          const fin = String(row[3] || 'Lainnya').trim() || 'Lainnya';
+          const amt = typeof rawRow[7] === 'number' ? rawRow[7] : parseIndoNumber_(row[7]);
+          totalValue += amt;
+          totalQty += 1;
+          groupTotals[fin] = (groupTotals[fin] || 0) + amt;
+        } else {
+          const statusCancel = String(row[15] || '').toLowerCase();
+          if (statusCancel.indexOf('cancelled') === -1 || statusCancel.indexOf('not cancelled') !== -1) {
+            const qty = typeof rawRow[35] === 'number' ? rawRow[35] : parseIndoNumber_(row[35]);
+            const price = typeof rawRow[36] === 'number' ? rawRow[36] : parseIndoNumber_(row[36]);
+            const brand = String(row[41] || 'Lainnya').trim() || 'Lainnya';
+            totalValue += price;
+            totalQty += qty;
+            groupTotals[brand] = (groupTotals[brand] || 0) + price;
+          }
+        }
+
+        dataRows.push(projected);
+      }
+
+      const topGroups = Object.keys(groupTotals).map(function (k) {
+        return { label: k, value: groupTotals[k] };
+      }).sort(function (a, b) {
+        return b.value - a.value;
+      }).slice(0, 6);
+
+      const totalFiltered = dataRows.length;
+      const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
+      const safePage = Math.min(page, totalPages);
+      const start = (safePage - 1) * pageSize;
+
+      return {
+        authorized: true,
+        sheetName: name,
+        mode: 'table',
+        headers: wantedCols.map(function (c) { return c.label; }),
+        numCols: wantedCols.map(function (c) { return !!c.isNum; }),
+        rows: dataRows.slice(start, start + pageSize),
+        page: safePage,
+        pageSize: pageSize,
+        totalPages: totalPages,
+        totalFiltered: totalFiltered,
+        totalRawRows: Math.max(0, lastRow - 1),
+        summary: {
+          totalValue: totalValue,
+          totalQty: totalQty,
+          topGroups: topGroups,
+          groupLabel: name === 'DATA INSTALLMENT' ? 'Top Financing' : 'Top Brand'
+        }
+      };
+    }
+
+    // Mode Report/Matrix (PRODUCT FOCUS, ICT&CE, DATA BRAND) — baca utuh + gabungan sel (merged cells) asli
+    const maxR = lastRow;
+    const maxC = lastCol;
+    const rangeObj = sheet.getRange(1, 1, maxR, maxC);
+    const grid = rangeObj.getDisplayValues();
+    const mergedRanges = rangeObj.getMergedRanges();
+
+    // Abaikan teks yang warnanya sama dengan background (putih di atas putih / tersembunyi)
+    const fontColors = rangeObj.getFontColors();
+    const bgColors = rangeObj.getBackgrounds();
+    for (let r = 0; r < grid.length; r++) {
+      for (let c = 0; c < maxC; c++) {
+        const fc = String(fontColors[r][c] || '').toLowerCase();
+        const bg = String(bgColors[r][c] || '').toLowerCase();
+        const isWhiteOnWhite = (fc === '#ffffff' || fc === '#fff') && (!bg || bg === '#ffffff' || bg === '#fff' || bg === 'transparent');
+        if (fc && (fc === bg || isWhiteOnWhite)) {
+          grid[r][c] = '';
+        }
+      }
+    }
+
+    // Trim baris kosong & kolom kosong di kiri/kanan sambil menyimpan peta indeks asli
+    let minCol = maxC;
+    let maxUsedCol = 0;
+    const cleanRows = [];
+    const origToNewRow = {};
+    for (let r = 0; r < grid.length; r++) {
+      const hasAny = grid[r].some(function (cell) { const s = String(cell || '').trim(); return s !== '' && s !== '-'; });
+      if (!hasAny) continue;
+      for (let c = 0; c < maxC; c++) {
+        if (String(grid[r][c] || '').trim() !== '') {
+          if (c < minCol) minCol = c;
+          if (c > maxUsedCol) maxUsedCol = c;
+        }
+      }
+      origToNewRow[r] = cleanRows.length;
+      cleanRows.push(grid[r]);
+    }
+    if (minCol > maxUsedCol) { minCol = 0; maxUsedCol = 0; }
+
+    const trimmed = cleanRows.map(function (row) {
+      return row.slice(minCol, maxUsedCol + 1).map(function (v) {
+        return String(v || '').trim();
+      });
+    });
+
+    // Petakan seluruh gabungan sel asli Spreadsheet ke koordinat tabel yang sudah dirapikan
+    const merges = [];
+    mergedRanges.forEach(function (mr) {
+      const sr = mr.getRow() - 1;
+      const er = sr + mr.getNumRows() - 1;
+      const sc = Math.max(minCol, mr.getColumn() - 1);
+      const ec = Math.min(maxUsedCol, (mr.getColumn() - 1) + mr.getNumColumns() - 1);
+      if (ec < sc) return;
+
+      const keptRows = [];
+      for (let rr = sr; rr <= er; rr++) {
+        if (origToNewRow.hasOwnProperty(rr)) keptRows.push(origToNewRow[rr]);
+      }
+      if (!keptRows.length) return;
+      const rs = keptRows.length;
+      const cs = ec - sc + 1;
+      if (rs > 1 || cs > 1) {
+        merges.push({ r: keptRows[0], c: sc - minCol, rs: rs, cs: cs });
+      }
+    });
+
+    return {
+      authorized: true,
+      sheetName: name,
+      mode: 'matrix',
+      rows: trimmed,
+      merges: merges,
+      totalRows: trimmed.length,
+      colCount: maxUsedCol - minCol + 1
+    };
+  } catch (err) {
+    return { authorized: true, sheetName: sheetName, error: err.message || String(err) };
+  }
+}
+
+/**
+ * Helper: Hitung trend omzet harian dari tab THIS MONTH (cepat, hanya baca 2 kolom)
+ */
+function buildDailyTrend_(sheet) {
+  if (!sheet) return [];
+  const lastRow = sheet.getLastRow();
+  if (lastRow < 2) return [];
+
+  const dates = sheet.getRange(2, 5, lastRow - 1, 1).getDisplayValues();
+  const prices = sheet.getRange(2, 37, lastRow - 1, 1).getValues();
+  const cancels = sheet.getRange(2, 16, lastRow - 1, 1).getDisplayValues();
+  const map = {};
+
+  for (let i = 0; i < dates.length; i++) {
+    const cancelStr = String(cancels[i][0] || '').toLowerCase();
+    if (cancelStr.indexOf('cancelled') !== -1 && cancelStr.indexOf('not cancelled') === -1) continue;
+    const rawDate = String(dates[i][0] || '').trim();
+    if (!rawDate) continue;
+    // Ambil bagian tanggal DD/MM atau MM/DD
+    const dayPart = rawDate.split(' ')[0];
+    const parts = dayPart.split(/[\/\-]/);
+    if (parts.length < 2) continue;
+    const key = parts[0].length === 4 ? (parts[2] + '/' + parts[1]) : (parts[0] + '/' + parts[1]);
+    const val = typeof prices[i][0] === 'number' ? prices[i][0] : parseIndoNumber_(prices[i][0]);
+    if (val > 0) map[key] = (map[key] || 0) + val;
+  }
+
+  return Object.keys(map).sort().slice(-14).map(function (k) {
+    return { label: k, value: Math.round(map[k]) };
+  });
+}
+
+function parseIndoNumber_(val) {
+  if (val === null || val === undefined) return 0;
+  let s = String(val).trim();
+  if (!s) return 0;
+  let isNeg = false;
+  if (s.startsWith('(') && s.endsWith(')')) { isNeg = true; s = s.slice(1, -1).trim(); }
+  if (s.startsWith('-')) { isNeg = true; s = s.slice(1).trim(); }
+  s = s.replace(/Rp|IDR|\s|%/gi, '');
+  if (s.indexOf('.') !== -1 && s.indexOf(',') !== -1) {
+    s = s.lastIndexOf(',') > s.lastIndexOf('.') ? s.replace(/\./g, '').replace(',', '.') : s.replace(/,/g, '');
+  } else if (s.indexOf('.') !== -1) {
+    const parts = s.split('.');
+    if (parts.length > 2 || (parts.length === 2 && parts[1].length === 3)) s = s.replace(/\./g, '');
+  } else if (s.indexOf(',') !== -1) {
+    const parts = s.split(',');
+    s = (parts.length === 2 && parts[1].length <= 2) ? s.replace(',', '.') : s.replace(/,/g, '');
+  }
+  const num = parseFloat(s);
+  if (isNaN(num)) return 0;
+  return isNeg ? -Math.abs(num) : num;
+}
+
+function normalizePct_(rawVal, displayVal) {
+  if (typeof rawVal === 'number' && !isNaN(rawVal)) {
+    const str = String(displayVal || '');
+    if (str.indexOf('%') !== -1 && Math.abs(rawVal) <= 5) return Math.round(rawVal * 100);
+    return Math.round(rawVal);
+  }
+  return Math.round(parseIndoNumber_(displayVal));
+}
+
+function shortenName_(fullName) {
+  const s = String(fullName || '').trim();
+  if (!s) return '';
+  if (s.toUpperCase().indexOf('GRAND') !== -1) return 'Grand Total';
+  const parts = s.split('-');
+  const clean = parts.length > 1 ? parts[1].trim() : s;
+  return clean.split(/\s+/)[0] || clean;
+}
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('📊 Dashboard')
+    .addItem('Buka Web App Dashboard', 'openWebAppDashboard')
+    .addToUi();
+}
+
+function openWebAppDashboard() {
+  const url = 'https://script.google.com/macros/s/AKfycbyOXesItB8OMnHKCLQ0aMoQ97tXKKLjCaZ1klI7Eq5z5Vo_Jxc4CY4L21dBSSG3trtD/exec';
+  if (!url) {
+    SpreadsheetApp.getUi().alert('Web App belum di-deploy. Buka Ekstensi → Apps Script → Terapkan → Deployment baru.');
+    return;
+  }
+  const html = HtmlService.createHtmlOutput(
+    '<div style="font-family:sans-serif;text-align:center;padding:18px;">' +
+      '<p style="margin:0 0 14px;color:#132538;font-size:14px;">Klik tombol di bawah untuk membuka Dashboard:</p>' +
+      '<a href="' + url + '" target="_blank" onclick="google.script.host.close();" ' +
+      'style="display:inline-block;padding:10px 20px;background:#164470;color:#fff;text-decoration:none;border-radius:99px;font-weight:600;font-size:13px;">' +
+      'Buka Dashboard</a>' +
+    '</div>'
+  ).setWidth(320).setHeight(130);
+  SpreadsheetApp.getUi().showModalDialog(html, '📊 Dashboard Tarum Barat II');
+}
