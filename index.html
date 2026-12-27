@@ -1315,7 +1315,7 @@
 
   <script>
     // TEMPEL URL WEB APP APPS SCRIPT KAMU (berakhiran /exec) DI BAWAH INI:
-    const API_URL = '';
+    const API_URL = 'https://script.google.com/macros/s/AKfycbyOXesItB8OMnHKCLQ0aMoQ97tXKKLjCaZ1klI7Eq5z5Vo_Jxc4CY4L21dBSSG3trtD/exec';
 
     let APP_DATA = null;
     let ACTIVE_STAFF = 'ALL';
@@ -1676,10 +1676,10 @@
 
     // Tempel link foto staff di sini (mendukung link Google Drive atau URL gambar langsung)
     const STAFF_PHOTOS = {
-      'Anggie': '',
-      'Dian': '',
-      'Poppy': ''
-    };
+   'Anggie': './anggie.jpg',
+   'Dian': './dian.jpg',
+   'Poppy': './poppy.jpg'
+ };
     function toDirectImg_(url) {
       const s = String(url || '').trim();
       if (!s) return '';
